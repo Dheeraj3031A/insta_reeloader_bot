@@ -2,25 +2,24 @@ import os
 import re
 import glob
 import uuid
-import time
-import socket
 import asyncio
 import logging
-import requests
 import shutil
-import instaloader
 from yt_dlp import YoutubeDL
 from telegram import Update, InputMediaPhoto, InputMediaVideo
-from telegram.ext import ApplicationBuilder, MessageHandler, ContextTypes, filters
+from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, filters
 
 # --- CONFIGURATION ---
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
 DOWNLOAD_FOLDER = "downloads"
 os.makedirs(DOWNLOAD_FOLDER, exist_ok=True)
 
-INSTAGRAM_REGEX = r"(https?://(?:www\.)?instagram\.com/(?:reel|p|tv)/[^\s?#]+)"
+URL_REGEX = r"https?://[^\s<>\"']+"
 
-logging.basicConfig(level=logging.INFO)
+# Telegram Bot API upload limit for bots is 50 MB
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+MAX_PLAYLIST_ITEMS = 10
+MAX_DOWNLOAD_SECONDS = 280
 
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -33,7 +32,6 @@ ALLOWED_EXTS = IMAGE_EXTS | VIDEO_EXTS
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36",
-    "Referer": "https://www.instagram.com/",
 }
 
 
@@ -48,179 +46,181 @@ async def cleanup_old_files(context):
         logging.warning(f"Cleanup task error: {e}")
 
 
-# ---------------- DOWNLOAD FUNCTION ----------------
-def download_instagram(url):
-    socket.setdefaulttimeout(60)
+# ---------------- HELP COMMAND ----------------
+HELP_TEXT = (
+    "<blockquote>"
+    "🏴‍☠️ <b>Kaizoku Bot</b>\n\n"
+    "Send a link from YouTube, Facebook, Instagram, TikTok, X/Twitter, Reddit, "
+    "Vimeo, Pinterest, SoundCloud and 1000+ other sites, and I'll download it for you.\n\n"
+    "Supports:\n"
+    "• Videos\n"
+    "• Reels / Shorts\n"
+    "• Photos and carousels\n"
+    "• Playlists (first 10 items)\n\n"
+    "Just paste a link like:\n"
+    "https://www.youtube.com/watch?v=ABC123\n"
+    "https://www.facebook.com/watch/?v=12345\n"
+    "https://www.instagram.com/reel/ABC123/\n"
+    "https://www.tiktok.com/@user/video/12345\n"
+    "</blockquote>"
+)
 
+
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(HELP_TEXT, parse_mode="HTML")
+
+
+# ---------------- DOWNLOAD FUNCTION ----------------
+def download_media(url):
     job_id = uuid.uuid4().hex
     job_dir = os.path.join(DOWNLOAD_FOLDER, job_id)
     os.makedirs(job_dir, exist_ok=True)
 
-    shortcode_match = re.search(r"/(?:p|reel|tv)/([^/?#]+)", url)
-    if not shortcode_match:
-        raise Exception("Could not parse Instagram shortcode from URL.")
-    shortcode = shortcode_match.group(1)
+    meta = {"uploader": "Unknown", "description": "", "title": ""}
 
-    # --- STAGE 1: yt-dlp (best for reels/videos) ---
     ydl_opts = {
-        "quiet": False,
+        "quiet": True,
+        "no_warnings": True,
+        "ignoreerrors": False,
         "outtmpl": os.path.join(job_dir, "%(autonumber)s.%(ext)s"),
-        "ignoreerrors": True,
-        "socket_timeout": 30,
         "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
-        "writethumbnail": False,
+        "merge_output_format": "mp4",
+        "socket_timeout": 30,
+        "retries": 3,
+        "noplaylist": bool(re.search(r"[?&]list=", url)),
+        "playlistend": MAX_PLAYLIST_ITEMS,
+        "restrictfilenames": True,
         "http_headers": HEADERS,
+        "writethumbnail": False,
+        "max_filesize": MAX_UPLOAD_BYTES,
+        "paths": {"temp": job_dir},
     }
-
-    meta = None
     try:
         with YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=True)
-        if info:
-            meta = info
-            if info.get("_type") == "playlist" and info.get("entries"):
-                entries = [e for e in info["entries"] if e]
-                meta = entries[0] if entries else info
-    except Exception as e:
-        logging.warning(f"yt-dlp stage failed: {e}")
+    except Exception:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise
+
+    if info:
+        if info.get("_type") == "playlist" and info.get("entries"):
+            entries = [e for e in info["entries"] if e]
+            top = entries[0] if entries else info
+        else:
+            top = info
+        meta = {
+            "uploader": top.get("uploader") or top.get("channel") or "Unknown",
+            "description": top.get("description") or top.get("title") or "",
+            "title": top.get("title") or "",
+        }
 
     all_files = sorted(glob.glob(os.path.join(job_dir, "*")))
-    media_files = [f for f in all_files if os.path.splitext(f)[1].lower() in ALLOWED_EXTS]
-
-    # --- STAGE 2: Instaloader fallback (best for photos/carousels) ---
-    if not media_files:
-        logging.info("yt-dlp got nothing — trying instaloader...")
-        try:
-            L = instaloader.Instaloader(
-                download_videos=True,
-                download_video_thumbnails=False,
-                download_geotags=False,
-                download_comments=False,
-                save_metadata=False,
-                compress_json=False,
-                post_metadata_txt_pattern="",
-                quiet=True,
-                request_timeout=60,
-            )
-
-            post = instaloader.Post.from_shortcode(L.context, shortcode)
-
-            if not meta:
-                meta = {
-                    "uploader": post.owner_username,
-                    "description": post.caption or "",
-                    "title": post.caption or "",
-                }
-
-            if post.typename == "GraphSidecar":
-                logging.info(f"Carousel detected — downloading {post.mediacount} items...")
-                for idx, node in enumerate(post.get_sidecar_nodes()):
-                    try:
-                        url_to_fetch = node.video_url if node.is_video else node.display_url
-                        ext = ".mp4" if node.is_video else ".jpg"
-                        out_path = os.path.join(job_dir, f"{idx:03d}{ext}")
-                        resp = requests.get(url_to_fetch, timeout=60, headers=HEADERS)
-                        resp.raise_for_status()
-                        with open(out_path, "wb") as f:
-                            f.write(resp.content)
-                        logging.info(f"Downloaded carousel node {idx}: {out_path}")
-                    except Exception as e:
-                        logging.warning(f"Failed to download carousel node {idx}: {e}")
-                        continue
-            else:
-                try:
-                    url_to_fetch = post.video_url if post.is_video else post.url
-                    ext = ".mp4" if post.is_video else ".jpg"
-                    out_path = os.path.join(job_dir, f"000{ext}")
-                    resp = requests.get(url_to_fetch, timeout=60, headers=HEADERS)
-                    resp.raise_for_status()
-                    with open(out_path, "wb") as f:
-                        f.write(resp.content)
-                    logging.info(f"Downloaded single post: {out_path}")
-                except Exception as e:
-                    logging.error(f"Failed to download single post: {e}")
-
-            all_files = sorted(glob.glob(os.path.join(job_dir, "*")))
-            media_files = [
-                f for f in all_files
-                if os.path.splitext(f)[1].lower() in ALLOWED_EXTS
-            ]
-
-        except Exception as e:
-            logging.error(f"Instaloader stage failed: {e}")
-
-    if not meta:
-        meta = {"uploader": "Instagram User", "description": "", "title": ""}
+    media_files = [
+        f for f in all_files
+        if os.path.isfile(f) and os.path.splitext(f)[1].lower() in ALLOWED_EXTS
+    ]
 
     return meta, media_files, job_dir
 
 
 # ---------------- MESSAGE HANDLER ----------------
+def escape_html(text):
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message or not update.message.text:
         return
 
-    match = re.search(INSTAGRAM_REGEX, update.message.text)
+    match = re.search(URL_REGEX, update.message.text)
     if not match:
         return
 
-    url = match.group(1)
+    url = match.group(0).rstrip(".,;!?)]}\"'")
     chat_id = update.effective_chat.id
     thread_id = update.message.message_thread_id
+    is_group = update.effective_chat.type in ("group", "supergroup")
+    extra = {"message_thread_id": thread_id} if thread_id else {}
 
-    status_msg = await context.bot.send_message(
-        chat_id=chat_id,
-        text="⚡ Extracting media...",
-        message_thread_id=thread_id if thread_id else None,
-    )
+    status_msg = None
+    if not is_group:
+        status_msg = await context.bot.send_message(
+            chat_id=chat_id,
+            text="⚡ Extracting media...",
+        )
 
     job_dir = None
     try:
         info, files, job_dir = await asyncio.wait_for(
-            asyncio.to_thread(download_instagram, url),
+            asyncio.to_thread(download_media, url),
             timeout=300,
         )
 
         if not files:
-            await context.bot.edit_message_text(
-                "❌ No media found. This post may be private or age-restricted.",
+            await context.bot.send_message(
                 chat_id=chat_id,
-                message_id=status_msg.message_id,
+                text="❌ No media found. The post may be private, age-restricted, or the file is over 50 MB.",
+                **extra,
             )
+            if status_msg:
+                await context.bot.delete_message(chat_id=chat_id, message_id=status_msg.message_id)
             return
 
-        # Build caption
-        uploader = info.get("uploader") or info.get("channel") or "Instagram User"
-        description = info.get("description") or info.get("title") or ""
-        caption = f"👤 **{uploader}**\n\n{description[:400]}\n\n🔗 [Link]({url})"
+        uploader = escape_html(info.get("uploader") or "Unknown")
+        description = escape_html(info.get("description") or info.get("title") or "")
+        caption = f"<blockquote>👤 <b>{uploader}</b>\n\n{description[:400]}\n\n🔗 <a href='{escape_html(url)}'>Link</a></blockquote>"
 
-        # Send carousel in chunks of 10, caption on very last item
+        # Send multiple files in chunks of 10, caption on the very last item
         if len(files) > 1:
-            chunks = [files[i:i+10] for i in range(0, len(files), 10)]
+            chunks = [files[i:i + 10] for i in range(0, len(files), 10)]
             last_chunk_idx = len(chunks) - 1
+            skipped = 0
             for chunk_idx, chunk in enumerate(chunks):
                 media_group = []
-                last_item_idx = len(chunk) - 1
+                handles = []
                 for i, f_path in enumerate(chunk):
+                    if os.path.getsize(f_path) > MAX_UPLOAD_BYTES:
+                        skipped += 1
+                        logging.warning(f"Skipping large file: {f_path}")
+                        continue
                     ext = os.path.splitext(f_path)[1].lower()
-                    is_vid = ext in VIDEO_EXTS
-                    MediaClass = InputMediaVideo if is_vid else InputMediaPhoto
+                    MediaClass = InputMediaVideo if ext in VIDEO_EXTS else InputMediaPhoto
+                    fh = open(f_path, "rb")
+                    handles.append(fh)
                     media_group.append(
                         MediaClass(
-                            open(f_path, "rb"),
-                            caption=caption if (chunk_idx == last_chunk_idx and i == last_item_idx) else "",
-                            parse_mode="Markdown",
+                            fh,
+                            caption=caption if (chunk_idx == last_chunk_idx and i == len(chunk) - 1) else "",
+                            parse_mode="HTML",
                         )
                     )
-                await context.bot.send_media_group(
+                try:
+                    if media_group:
+                        # Put caption on the last item that will actually be sent
+                        if media_group[-1].caption == caption or chunk_idx == last_chunk_idx:
+                            media_group[-1].caption = caption
+                        await context.bot.send_media_group(chat_id=chat_id, media=media_group, **extra)
+                finally:
+                    for fh in handles:
+                        fh.close()
+            if skipped:
+                await context.bot.send_message(
                     chat_id=chat_id,
-                    media=media_group,
-                    message_thread_id=thread_id,
+                    text=f"⚠️ Skipped {skipped} file(s) larger than 50 MB.",
+                    **extra,
                 )
 
         # Send single file
         else:
             f_path = files[0]
+            size = os.path.getsize(f_path)
+            if size > MAX_UPLOAD_BYTES:
+                await context.bot.send_message(
+                    chat_id=chat_id,
+                    text=f"❌ File is {size // (1024 * 1024)} MB, over Telegram's 50 MB bot limit. Cannot send it.",
+                    **extra,
+                )
+                return
             ext = os.path.splitext(f_path)[1].lower()
             is_vid = ext in VIDEO_EXTS
             with open(f_path, "rb") as f:
@@ -229,36 +229,53 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         chat_id=chat_id,
                         video=f,
                         caption=caption,
-                        parse_mode="Markdown",
-                        message_thread_id=thread_id,
+                        parse_mode="HTML",
                         supports_streaming=True,
+                        **extra,
                     )
                 else:
                     await context.bot.send_photo(
                         chat_id=chat_id,
                         photo=f,
                         caption=caption,
-                        parse_mode="Markdown",
-                        message_thread_id=thread_id,
+                        parse_mode="HTML",
+                        **extra,
                     )
 
-        await context.bot.delete_message(chat_id=chat_id, message_id=status_msg.message_id)
+        if status_msg:
+            try:
+                await context.bot.delete_message(
+                    chat_id=chat_id,
+                    message_id=status_msg.message_id,
+                )
+            except Exception:
+                pass
 
     except asyncio.TimeoutError:
         logging.error("Download timed out after 5 minutes")
-        await context.bot.edit_message_text(
-            "❌ Download timed out. The post may be too large or Instagram is being slow.",
+        await context.bot.send_message(
             chat_id=chat_id,
-            message_id=status_msg.message_id,
+            text="❌ Download timed out. The video may be too large or the site is being slow.",
+            **extra,
         )
 
     except Exception as e:
         logging.exception("Download/send failed")
-        await context.bot.edit_message_text(
-            f"❌ Failed: {str(e)[:200]}",
-            chat_id=chat_id,
-            message_id=status_msg.message_id,
-        )
+        msg = str(e)
+        if "Unsupported URL" in msg:
+            text = "❌ This link is not supported."
+        elif "max-filesize" in msg or "larger than" in msg:
+            text = "❌ File is larger than 50 MB. Telegram bots cannot send it."
+        elif "Private" in msg or "login" in msg.lower() or "sign in" in msg.lower():
+            text = "❌ This post is private or needs login."
+        else:
+            text = f"❌ Failed: {msg[:200]}"
+        await context.bot.send_message(chat_id=chat_id, text=text, **extra)
+        if status_msg:
+            try:
+                await context.bot.delete_message(chat_id=chat_id, message_id=status_msg.message_id)
+            except Exception:
+                pass
 
     finally:
         if job_dir and os.path.exists(job_dir):
@@ -270,6 +287,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ---------------- MAIN ----------------
 def main():
+    if not BOT_TOKEN:
+        raise ValueError("BOT_TOKEN environment variable is not set!")
     print("🚀 Bot starting...")
     app = (
         ApplicationBuilder()
@@ -281,11 +300,10 @@ def main():
         .build()
     )
 
+    app.add_handler(CommandHandler("start", help_command))
+    app.add_handler(CommandHandler("help", help_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
-
-    # Wipe and recreate downloads folder every hour
     app.job_queue.run_repeating(cleanup_old_files, interval=3600, first=3600)
-
     app.run_polling()
 
 
