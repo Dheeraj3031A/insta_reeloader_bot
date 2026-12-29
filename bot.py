@@ -3,6 +3,7 @@ import re
 import glob
 import uuid
 import json
+import time
 import asyncio
 import logging
 import shutil
@@ -25,7 +26,10 @@ MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 MAX_PLAYLIST_ITEMS = 10
 MAX_DOWNLOAD_SECONDS = 280
 
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("telegram").setLevel(logging.WARNING)
 logging.getLogger("telegram.ext").setLevel(logging.WARNING)
@@ -130,6 +134,7 @@ def download_media(url):
         "merge_output_format": "mp4",
         "socket_timeout": 30,
         "retries": 3,
+        "concurrent_fragment_downloads": 4,
         "noplaylist": bool(re.search(r"[?&]list=", url)),
         "playlistend": MAX_PLAYLIST_ITEMS,
         "restrictfilenames": True,
@@ -171,10 +176,6 @@ def download_media(url):
 
 
 # ---------------- MESSAGE HANDLER ----------------
-def escape_html(text):
-    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-
-
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message or not update.message.text:
         return
@@ -193,15 +194,31 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_group:
         status_msg = await context.bot.send_message(
             chat_id=chat_id,
-            text="⚡ Extracting media...",
+            text="⚡ Downloading...",
         )
+
+    async def set_status(text):
+        if not status_msg:
+            return
+        try:
+            await context.bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=status_msg.message_id,
+                text=text,
+            )
+        except Exception:
+            pass
 
     job_dir = None
     try:
+        t0 = time.time()
         info, files, job_dir = await asyncio.wait_for(
             asyncio.to_thread(download_media, url),
             timeout=300,
         )
+        logging.info(f"Download took {time.time() - t0:.1f}s for {url}")
+        await set_status("📤 Uploading to Telegram...")
+        t1 = time.time()
 
         if not files:
             await context.bot.send_message(
@@ -213,11 +230,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await context.bot.delete_message(chat_id=chat_id, message_id=status_msg.message_id)
             return
 
-        uploader = escape_html(info.get("uploader") or "Unknown")
-        description = escape_html(info.get("description") or info.get("title") or "")
-        caption = f"<blockquote>👤 <b>{uploader}</b>\n\n{description[:400]}\n\n🔗 <a href='{escape_html(url)}'>Link</a></blockquote>"
-
-        # Send multiple files in chunks of 10, caption on the very last item
+        # Send multiple files in chunks of 10, no caption
         if len(files) > 1:
             chunks = [files[i:i + 10] for i in range(0, len(files), 10)]
             last_chunk_idx = len(chunks) - 1
@@ -234,18 +247,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     MediaClass = InputMediaVideo if ext in VIDEO_EXTS else InputMediaPhoto
                     fh = open(f_path, "rb")
                     handles.append(fh)
-                    media_group.append(
-                        MediaClass(
-                            fh,
-                            caption=caption if (chunk_idx == last_chunk_idx and i == len(chunk) - 1) else "",
-                            parse_mode="HTML",
-                        )
-                    )
+                    media_group.append(MediaClass(fh))
                 try:
                     if media_group:
-                        # Put caption on the last item that will actually be sent
-                        if media_group[-1].caption == caption or chunk_idx == last_chunk_idx:
-                            media_group[-1].caption = caption
                         await context.bot.send_media_group(chat_id=chat_id, media=media_group, **extra)
                 finally:
                     for fh in handles:
@@ -275,8 +279,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     await context.bot.send_video(
                         chat_id=chat_id,
                         video=f,
-                        caption=caption,
-                        parse_mode="HTML",
                         supports_streaming=True,
                         **extra,
                     )
@@ -284,11 +286,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     await context.bot.send_photo(
                         chat_id=chat_id,
                         photo=f,
-                        caption=caption,
-                        parse_mode="HTML",
                         **extra,
                     )
 
+        logging.info(f"Upload took {time.time() - t1:.1f}s for {url}")
         if status_msg:
             try:
                 await context.bot.delete_message(
