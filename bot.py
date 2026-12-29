@@ -1,5 +1,6 @@
 import os
 import re
+import html
 import glob
 import uuid
 import json
@@ -135,6 +136,17 @@ def _pick_media_url(node):
     return None, None
 
 
+def _meta_content(page, prop):
+    for pattern in (
+        r'<meta[^>]+(?:property|name)="%s"[^>]+content="([^"]+)"' % re.escape(prop),
+        r'<meta[^>]+content="([^"]+)"[^>]+(?:property|name)="%s"' % re.escape(prop),
+    ):
+        match = re.search(pattern, page)
+        if match:
+            return html.unescape(match.group(1))
+    return None
+
+
 def download_instagram_page(job_dir, url, error_text=""):
     """Get photos, carousels and videos from the Instagram post page HTML."""
     os.makedirs(job_dir, exist_ok=True)
@@ -162,7 +174,26 @@ def download_instagram_page(job_dir, url, error_text=""):
         if node:
             break
     if not node:
-        raise Exception("No media found")
+        # The post data may be missing for age-restricted or limited-audience posts.
+        # The page still has a preview image or video in its meta tags.
+        video_url = _meta_content(page, "og:video") or _meta_content(page, "og:video:secure_url")
+        image_url = _meta_content(page, "og:image") or _meta_content(page, "twitter:image")
+        if not video_url and not image_url:
+            raise Exception("No media found")
+        media_url, ext = (video_url, "mp4") if video_url else (image_url, "jpg")
+        req = urllib.request.Request(media_url, headers=HEADERS)
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            content = resp.read()
+        out_path = os.path.join(job_dir, f"00001.{ext}")
+        with open(out_path, "wb") as f:
+            f.write(content)
+        author = re.search(r"instagram\.com/([A-Za-z0-9_.]+)/p/", page)
+        meta = {
+            "uploader": author.group(1) if author else "Instagram User",
+            "description": _meta_content(page, "og:description") or "",
+            "title": _meta_content(page, "og:title") or "",
+        }
+        return meta, [out_path]
 
     items = node.get("carousel_media") or [node]
     media_files = []
