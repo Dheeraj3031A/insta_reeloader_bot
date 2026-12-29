@@ -17,6 +17,7 @@ from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, Con
 # --- CONFIGURATION ---
 load_dotenv()
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
+PROXY_URL = os.environ.get("PROXY_URL") or None
 DOWNLOAD_FOLDER = "downloads"
 os.makedirs(DOWNLOAD_FOLDER, exist_ok=True)
 
@@ -285,6 +286,8 @@ def download_media(url):
         "max_filesize": MAX_UPLOAD_BYTES,
         "paths": {"temp": job_dir},
     }
+    if PROXY_URL:
+        ydl_opts["proxy"] = PROXY_URL
     is_instagram = "instagram.com" in url
     resolved_url = url
     if is_instagram:
