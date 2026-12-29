@@ -41,6 +41,15 @@ ALLOWED_EXTS = IMAGE_EXTS | VIDEO_EXTS
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36",
 }
+MOBILE_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+}
+GOOGLEBOT_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+INSTAGRAM_SHORTCODE_RE = r"/(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)"
 
 
 # ---------------- CLEANUP TASK ----------------
@@ -78,10 +87,112 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(HELP_TEXT, parse_mode="HTML")
 
 
-# ---------------- INSTAGRAM PHOTO FALLBACK ----------------
+# ---------------- INSTAGRAM HELPERS ----------------
+def resolve_instagram_url(url):
+    """Turn instagram.com/share/XXXX links into the canonical /p/<shortcode>/ URL."""
+    if "instagram.com/share/" not in url:
+        return url
+    req = urllib.request.Request(url, headers=MOBILE_HEADERS)
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        final_url = resp.geturl()
+    match = re.search(INSTAGRAM_SHORTCODE_RE, final_url)
+    if match:
+        return f"https://www.instagram.com/p/{match.group(1)}/"
+    return url
+
+
+def _find_media_node(obj, shortcode):
+    if isinstance(obj, dict):
+        if obj.get("code") == shortcode and any(
+            k in obj for k in ("image_versions2", "video_versions", "carousel_media")
+        ):
+            return obj
+        for value in obj.values():
+            found = _find_media_node(value, shortcode)
+            if found:
+                return found
+    elif isinstance(obj, list):
+        for value in obj:
+            found = _find_media_node(value, shortcode)
+            if found:
+                return found
+    return None
+
+
+def _pick_media_url(node):
+    videos = node.get("video_versions") or []
+    if videos:
+        for v in videos:
+            if v.get("type") == 101 and v.get("url"):
+                return v["url"], "mp4"
+        if videos[0].get("url"):
+            return videos[0]["url"], "mp4"
+    candidates = (node.get("image_versions2") or {}).get("candidates") or []
+    if candidates and candidates[0].get("url"):
+        return candidates[0]["url"], "jpg"
+    if node.get("display_uri"):
+        return node["display_uri"], "jpg"
+    return None, None
+
+
+def download_instagram_page(job_dir, url, error_text=""):
+    """Get photos, carousels and videos from the Instagram post page HTML."""
+    os.makedirs(job_dir, exist_ok=True)
+    match = re.search(INSTAGRAM_SHORTCODE_RE, url)
+    if not match:
+        match = re.search(r"\[Instagram\]\s+([A-Za-z0-9_-]+)", error_text)
+    if not match:
+        raise Exception("Unsupported URL")
+    shortcode = match.group(1)
+
+    page_url = f"https://www.instagram.com/p/{shortcode}/"
+    req = urllib.request.Request(page_url, headers=GOOGLEBOT_HEADERS)
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        page = resp.read().decode("utf-8", "ignore")
+
+    node = None
+    for script in re.findall(
+        r'<script type="application/json"[^>]*>(.*?)</script>', page, re.S
+    ):
+        try:
+            data = json.loads(script)
+        except Exception:
+            continue
+        node = _find_media_node(data, shortcode)
+        if node:
+            break
+    if not node:
+        raise Exception("No media found")
+
+    items = node.get("carousel_media") or [node]
+    media_files = []
+    for idx, item in enumerate(items, 1):
+        media_url, ext = _pick_media_url(item)
+        if not media_url:
+            continue
+        req = urllib.request.Request(media_url, headers=HEADERS)
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            content = resp.read()
+        out_path = os.path.join(job_dir, f"{idx:05d}.{ext}")
+        with open(out_path, "wb") as f:
+            f.write(content)
+        media_files.append(out_path)
+
+    if not media_files:
+        raise Exception("No media found")
+
+    user = node.get("user") or {}
+    meta = {
+        "uploader": user.get("username") or "Instagram User",
+        "description": (node.get("caption") or {}).get("text") or "",
+        "title": (node.get("caption") or {}).get("text") or "",
+    }
+    return meta, media_files
+
+
 def download_instagram_photo(job_dir, url):
     os.makedirs(job_dir, exist_ok=True)
-    match = re.search(r"/(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)", url)
+    match = re.search(INSTAGRAM_SHORTCODE_RE, url)
     if not match:
         raise Exception("Unsupported URL")
     shortcode = match.group(1)
@@ -143,15 +254,33 @@ def download_media(url):
         "max_filesize": MAX_UPLOAD_BYTES,
         "paths": {"temp": job_dir},
     }
+    is_instagram = "instagram.com" in url
+    resolved_url = url
+    if is_instagram:
+        try:
+            resolved_url = resolve_instagram_url(url)
+        except Exception as e:
+            logging.warning(f"Could not resolve Instagram share link: {e}")
+
     try:
         with YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
+            info = ydl.extract_info(resolved_url, download=True)
     except Exception as e:
         shutil.rmtree(job_dir, ignore_errors=True)
-        if "instagram.com" in url and "no video in this post" in str(e).lower():
-            logging.info("Instagram video extractor found no video, trying photo fallback")
-            meta, media_files = download_instagram_photo(job_dir, url)
-            return meta, media_files, job_dir
+        if is_instagram:
+            logging.info("yt-dlp failed for Instagram, trying page fallback")
+            try:
+                meta, media_files = download_instagram_page(job_dir, resolved_url, str(e))
+                return meta, media_files, job_dir
+            except Exception as fb_err:
+                logging.warning(f"Instagram page fallback failed: {fb_err}")
+            if "no video in this post" in str(e).lower():
+                try:
+                    logging.info("Trying Instagram oembed photo fallback")
+                    meta, media_files = download_instagram_photo(job_dir, resolved_url)
+                    return meta, media_files, job_dir
+                except Exception as oe_err:
+                    logging.warning(f"Instagram oembed fallback failed: {oe_err}")
         raise
 
     if info:
