@@ -185,6 +185,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     url = match.group(0).rstrip(".,;!?)]}\"'")
+    if re.match(r"https?://(www\.)?(t\.me|telegram\.me|telegram\.dog)/", url, re.IGNORECASE):
+        return
     chat_id = update.effective_chat.id
     thread_id = update.message.message_thread_id
     is_group = update.effective_chat.type in ("group", "supergroup")
