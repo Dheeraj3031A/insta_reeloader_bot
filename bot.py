@@ -293,9 +293,20 @@ def download_media(url):
         except Exception as e:
             logging.warning(f"Could not resolve Instagram share link: {e}")
 
+    is_youtube = "youtube.com" in url or "youtu.be" in url
+
     try:
-        with YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(resolved_url, download=True)
+        try:
+            with YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(resolved_url, download=True)
+        except Exception as yt_err:
+            if not is_youtube:
+                raise
+            logging.info(f"YouTube default client failed ({yt_err}), retrying with tv_embedded client")
+            retry_opts = dict(ydl_opts)
+            retry_opts["extractor_args"] = {"youtube": {"player_client": ["tv_embedded"]}}
+            with YoutubeDL(retry_opts) as ydl:
+                info = ydl.extract_info(resolved_url, download=True)
     except Exception as e:
         shutil.rmtree(job_dir, ignore_errors=True)
         if is_instagram:
@@ -476,11 +487,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         msg = re.sub(r"\x1b\[[0-9;]*m", "", msg)
         if "Unsupported URL" in msg:
             text = "❌ This link is not supported."
+        elif "not a bot" in msg.lower():
+            text = "❌ YouTube blocked the download (bot check). Try again later."
         elif "no video in this post" in msg.lower():
             text = "❌ This post has no video, and I could not get the photo."
         elif "max-filesize" in msg or "larger than" in msg:
             text = "❌ File is larger than 50 MB. Telegram bots cannot send it."
-        elif "Private" in msg or "login" in msg.lower() or "sign in" in msg.lower():
+        elif "private video" in msg.lower() or "private media" in msg.lower() or "login required" in msg.lower():
             text = "❌ This post is private or needs login."
         else:
             text = f"❌ Failed: {msg[:200]}"
