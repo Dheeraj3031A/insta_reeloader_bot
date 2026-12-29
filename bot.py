@@ -190,12 +190,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     is_group = update.effective_chat.type in ("group", "supergroup")
     extra = {"message_thread_id": thread_id} if thread_id else {}
 
-    status_msg = None
-    if not is_group:
-        status_msg = await context.bot.send_message(
-            chat_id=chat_id,
-            text="⚡ Downloading...",
-        )
+    status_kwargs = dict(extra)
+    if is_group:
+        status_kwargs["reply_to_message_id"] = update.message.message_id
+    status_msg = await context.bot.send_message(
+        chat_id=chat_id,
+        text="⚡ Downloading...",
+        **status_kwargs,
+    )
 
     async def set_status(text):
         if not status_msg:
