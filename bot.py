@@ -5,11 +5,13 @@ import uuid
 import asyncio
 import logging
 import shutil
+from dotenv import load_dotenv
 from yt_dlp import YoutubeDL
 from telegram import Update, InputMediaPhoto, InputMediaVideo
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, filters
 
 # --- CONFIGURATION ---
+load_dotenv()
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
 DOWNLOAD_FOLDER = "downloads"
 os.makedirs(DOWNLOAD_FOLDER, exist_ok=True)
