@@ -320,10 +320,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     thread_id = update.message.message_thread_id
     is_group = update.effective_chat.type in ("group", "supergroup")
     extra = {"message_thread_id": thread_id} if thread_id else {}
+    extra["reply_to_message_id"] = update.message.message_id
 
     status_kwargs = dict(extra)
-    if is_group:
-        status_kwargs["reply_to_message_id"] = update.message.message_id
     status_msg = await context.bot.send_message(
         chat_id=chat_id,
         text="⚡ Downloading...",
