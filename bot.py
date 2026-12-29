@@ -2,9 +2,11 @@ import os
 import re
 import glob
 import uuid
+import json
 import asyncio
 import logging
 import shutil
+import urllib.request
 from dotenv import load_dotenv
 from yt_dlp import YoutubeDL
 from telegram import Update, InputMediaPhoto, InputMediaVideo
@@ -72,6 +74,44 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(HELP_TEXT, parse_mode="HTML")
 
 
+# ---------------- INSTAGRAM PHOTO FALLBACK ----------------
+def download_instagram_photo(job_dir, url):
+    os.makedirs(job_dir, exist_ok=True)
+    match = re.search(r"/(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)", url)
+    if not match:
+        raise Exception("Unsupported URL")
+    shortcode = match.group(1)
+
+    api_url = f"https://www.instagram.com/api/v1/oembed/?url=https://www.instagram.com/p/{shortcode}/"
+    headers = {
+        **HEADERS,
+        "x-ig-app-id": "936619743392459",
+        "Accept": "application/json",
+    }
+    req = urllib.request.Request(api_url, headers=headers)
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        data = json.loads(resp.read().decode("utf-8", "ignore"))
+
+    image_url = data.get("thumbnail_url")
+    if not image_url:
+        raise Exception("No media found")
+
+    req = urllib.request.Request(image_url, headers=HEADERS)
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        image_bytes = resp.read()
+
+    out_path = os.path.join(job_dir, "00001.jpg")
+    with open(out_path, "wb") as f:
+        f.write(image_bytes)
+
+    meta = {
+        "uploader": data.get("author_name") or "Instagram User",
+        "description": data.get("title") or "",
+        "title": data.get("title") or "",
+    }
+    return meta, [out_path]
+
+
 # ---------------- DOWNLOAD FUNCTION ----------------
 def download_media(url):
     job_id = uuid.uuid4().hex
@@ -83,6 +123,7 @@ def download_media(url):
     ydl_opts = {
         "quiet": True,
         "no_warnings": True,
+        "no_color": True,
         "ignoreerrors": False,
         "outtmpl": os.path.join(job_dir, "%(autonumber)s.%(ext)s"),
         "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
@@ -100,8 +141,12 @@ def download_media(url):
     try:
         with YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=True)
-    except Exception:
+    except Exception as e:
         shutil.rmtree(job_dir, ignore_errors=True)
+        if "instagram.com" in url and "no video in this post" in str(e).lower():
+            logging.info("Instagram video extractor found no video, trying photo fallback")
+            meta, media_files = download_instagram_photo(job_dir, url)
+            return meta, media_files, job_dir
         raise
 
     if info:
@@ -264,8 +309,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         logging.exception("Download/send failed")
         msg = str(e)
+        msg = re.sub(r"\x1b\[[0-9;]*m", "", msg)
         if "Unsupported URL" in msg:
             text = "❌ This link is not supported."
+        elif "no video in this post" in msg.lower():
+            text = "❌ This post has no video, and I could not get the photo."
         elif "max-filesize" in msg or "larger than" in msg:
             text = "❌ File is larger than 50 MB. Telegram bots cannot send it."
         elif "Private" in msg or "login" in msg.lower() or "sign in" in msg.lower():
